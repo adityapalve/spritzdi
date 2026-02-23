@@ -55,6 +55,7 @@ struct GifRenderContext {
 
 GifRenderContext gifCtx = {0, 0};
 uint16_t gifLineBuffer[240];
+int gifScale = 1;
 
 // Normalize mixed library return conventions:
 // - JPEGDEC uses bool-ish success (1=true)
@@ -173,79 +174,50 @@ void gifDrawCallback(GIFDRAW* draw) {
     return;
   }
 
-  int xBase = gifCtx.offsetX + draw->iX;
-  int y = gifCtx.offsetY + draw->iY + draw->y;
+  int xBase = gifCtx.offsetX + (draw->iX * gifScale);
+  int yBase = gifCtx.offsetY + ((draw->iY + draw->y) * gifScale);
   int w = draw->iWidth;
   uint8_t* src = draw->pPixels;
   uint16_t* palette = draw->pPalette;
 
-  if (y < 0 || y >= tft.height() || xBase >= tft.width() || xBase + w <= 0) {
+  if (yBase >= tft.height() || xBase >= tft.width()) {
     return;
   }
 
-  // Left clip
-  if (xBase < 0) {
-    int clip = -xBase;
-    if (clip >= w) {
-      return;
+  int outW = 0;
+  for (int i = 0; i < w && outW < static_cast<int>(sizeof(gifLineBuffer) / sizeof(gifLineBuffer[0])); i++) {
+    uint8_t idx = src[i];
+    if (draw->ucHasTransparency && idx == draw->ucTransparent) {
+      for (int s = 0; s < gifScale && outW < static_cast<int>(sizeof(gifLineBuffer) / sizeof(gifLineBuffer[0])); s++) {
+        gifLineBuffer[outW++] = ST77XX_BLACK;
+      }
+    } else {
+      uint16_t c = palette[idx];
+      for (int s = 0; s < gifScale && outW < static_cast<int>(sizeof(gifLineBuffer) / sizeof(gifLineBuffer[0])); s++) {
+        gifLineBuffer[outW++] = c;
+      }
     }
-    src += clip;
-    w -= clip;
-    xBase = 0;
   }
-  // Right clip
-  if (xBase + w > tft.width()) {
-    w = tft.width() - xBase;
-  }
-  if (w <= 0) {
+
+  if (outW <= 0) {
     return;
   }
 
-  if (draw->ucDisposalMethod == 2) {
-    for (int i = 0; i < w; i++) {
-      if (src[i] == draw->ucTransparent) {
-        src[i] = draw->ucBackground;
-      }
-    }
-    draw->ucHasTransparency = 0;
+  if (xBase + outW > tft.width()) {
+    outW = tft.width() - xBase;
+  }
+  if (outW <= 0) {
+    return;
   }
 
-  if (draw->ucHasTransparency) {
-    int x = 0;
-    while (x < w) {
-      // Skip transparent run
-      while (x < w && src[x] == draw->ucTransparent) {
-        x++;
-      }
-      if (x >= w) {
-        break;
-      }
-
-      // Collect opaque run
-      int runStart = x;
-      int runLen = 0;
-      while (x < w && src[x] != draw->ucTransparent) {
-        if (runLen < static_cast<int>(sizeof(gifLineBuffer) / sizeof(gifLineBuffer[0]))) {
-          gifLineBuffer[runLen] = palette[src[x]];
-        }
-        runLen++;
-        x++;
-      }
-
-      if (runLen > 0) {
-        tft.startWrite();
-        tft.setAddrWindow(xBase + runStart, y, runLen, 1);
-        tft.writePixels(gifLineBuffer, runLen, false, false);
-        tft.endWrite();
-      }
-    }
-  } else {
-    for (int i = 0; i < w; i++) {
-      gifLineBuffer[i] = palette[src[i]];
+  for (int sy = 0; sy < gifScale; sy++) {
+    int y = yBase + sy;
+    if (y < 0 || y >= tft.height()) {
+      continue;
     }
     tft.startWrite();
-    tft.setAddrWindow(xBase, y, w, 1);
-    tft.writePixels(gifLineBuffer, w, false, false);
+    tft.setAddrWindow(xBase, y, outW, 1);
+    tft.writePixels(gifLineBuffer, outW, false, false);
     tft.endWrite();
   }
 }
@@ -507,8 +479,13 @@ bool startGifPlayback() {
 
   const int canvasW = gif.getCanvasWidth();
   const int canvasH = gif.getCanvasHeight();
-  gifCtx.offsetX = (tft.width() - canvasW) / 2;
-  gifCtx.offsetY = (tft.height() - canvasH) / 2;
+  gifScale = min(tft.width() / canvasW, tft.height() / canvasH);
+  if (gifScale < 1) gifScale = 1;
+
+  const int scaledW = canvasW * gifScale;
+  const int scaledH = canvasH * gifScale;
+  gifCtx.offsetX = (tft.width() - scaledW) / 2;
+  gifCtx.offsetY = (tft.height() - scaledH) / 2;
   if (gifCtx.offsetX < 0) gifCtx.offsetX = 0;
   if (gifCtx.offsetY < 0) gifCtx.offsetY = 0;
 
@@ -522,7 +499,7 @@ bool startGifPlayback() {
 
   if (frameDelayMs < 20) frameDelayMs = 20;
   gifNextFrameMs = millis() + static_cast<uint32_t>(frameDelayMs);
-  Serial.printf("GIF playback started (%dx%d), first delay=%dms\n", canvasW, canvasH, frameDelayMs);
+  Serial.printf("GIF playback started (%dx%d, scale=%d), first delay=%dms\n", canvasW, canvasH, gifScale, frameDelayMs);
   return true;
 }
 
